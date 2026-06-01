@@ -1,23 +1,7 @@
 #!/usr/bin/env python3
-"""
-AWS Multi-Account Inventory Lambda Function
-
-Fetches inventory from multiple AWS accounts using credentials stored in SSM Parameter Store,
-generates Excel reports, and stores them in S3.
-
-SSM Parameter Store structure (full paths defined in ACCOUNTS below):
-  /fetch_inv/dev-access-key
-  /fetch_inv/dev-secret-key
-  /fetch_inv/uat-access-key
-  /fetch_inv/uat-secret-key
-  etc.
-
-S3 output structure:
-  s3://{bucket}/{year}/{month}/{AccountName}_{env}_YYYYMMDD_HHMMSS.xlsx
-"""
 
 import boto3
-import pandas as pd
+from openpyxl import Workbook
 from datetime import datetime
 import logging
 import os
@@ -27,37 +11,31 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 # Configuration
-S3_BUCKET = os.environ.get('S3_BUCKET', 'aws-inventory-collector')
+S3_BUCKET = os.environ.get('S3_BUCKET', 'aws-artifact-collector')
 
 # ============================================================================
 # ACCOUNT DEFINITIONS
-# Add/remove accounts here. Each entry maps an environment name to its
-# full SSM parameter paths for access key and secret key.
+# Add/remove accounts here. Each entry maps an environment name to the
+# IAM role ARN in that target account (with ReadOnlyAccess).
 # ============================================================================
 ACCOUNTS = {
     'dev': {
-        'access_key_ssm': '/fetch_inv/dev-access-key',
-        'secret_key_ssm': '/fetch_inv/dev-secret-key',
+        'role_arn': 'arn:aws:iam::111111111111:role/inventory-readonly-role',
     },
     'uat': {
-        'access_key_ssm': '/fetch_inv/uat-access-key',
-        'secret_key_ssm': '/fetch_inv/uat-secret-key',
+        'role_arn': 'arn:aws:iam::222222222222:role/inventory-readonly-role',
     },
     'prod': {
-        'access_key_ssm': '/fetch_inv/prod-access-key',
-        'secret_key_ssm': '/fetch_inv/prod-secret-key',
+        'role_arn': 'arn:aws:iam::333333333333:role/inventory-readonly-role',
     },
     'oldprod': {
-        'access_key_ssm': '/fetch_inv/oldprod-access-key',
-        'secret_key_ssm': '/fetch_inv/oldprod-secret-key',
+        'role_arn': 'arn:aws:iam::444444444444:role/inventory-readonly-role',
     },
     'network': {
-        'access_key_ssm': '/fetch_inv/network-access-key',
-        'secret_key_ssm': '/fetch_inv/network-secret-key',
+        'role_arn': 'arn:aws:iam::555555555555:role/inventory-readonly-role',
     },
     'sharedservice': {
-        'access_key_ssm': '/fetch_inv/sharedservice-access-key',
-        'secret_key_ssm': '/fetch_inv/sharedservice-secret-key',
+        'role_arn': 'arn:aws:iam::666666666666:role/inventory-readonly-role',
     },
 }
 
@@ -88,10 +66,24 @@ def get_ssm_parameter(ssm_client, name):
 
 
 def get_account_session(ssm_client, account_config):
-    """Create a boto3 session for a target account using SSM-stored credentials"""
-    access_key = get_ssm_parameter(ssm_client, account_config['access_key_ssm'])
-    secret_key = get_ssm_parameter(ssm_client, account_config['secret_key_ssm'])
-    return boto3.Session(aws_access_key_id=access_key, aws_secret_access_key=secret_key)
+    """Create a boto3 session for a target account using cross-account role assumption"""
+    role_arn = account_config['role_arn']
+    try:
+        sts = boto3.client('sts')
+        response = sts.assume_role(
+            RoleArn=role_arn,
+            RoleSessionName='inventory-collector',
+            DurationSeconds=3600
+        )
+        credentials = response['Credentials']
+        return boto3.Session(
+            aws_access_key_id=credentials['AccessKeyId'],
+            aws_secret_access_key=credentials['SecretAccessKey'],
+            aws_session_token=credentials['SessionToken']
+        )
+    except Exception as e:
+        logger.error(f"Failed to assume role {role_arn}: {e}")
+        raise
 
 
 def get_account_info(session):
@@ -132,27 +124,29 @@ def fetch_ec2(session, regions):
     for region in regions:
         try:
             ec2 = session.client('ec2', region_name=region)
-            for res in ec2.describe_instances()['Reservations']:
-                for i in res['Instances']:
-                    tags = {t['Key']: t['Value'] for t in i.get('Tags', [])}
-                    vols = [b['Ebs']['VolumeId'] for b in i.get('BlockDeviceMappings', []) if 'Ebs' in b]
-                    items.append({
-                        'Sr. No': sn,
-                        'InstanceId': i['InstanceId'],
-                        'Name': tags.get('Name', 'N/A'),
-                        'State': i['State']['Name'],
-                        'Type': i['InstanceType'],
-                        'AZ': i['Placement']['AvailabilityZone'],
-                        'PublicIP': i.get('PublicIpAddress', 'N/A'),
-                        'PrivateIP': i.get('PrivateIpAddress', 'N/A'),
-                        'VpcId': i.get('VpcId', 'N/A'),
-                        'SubnetId': i.get('SubnetId', 'N/A'),
-                        'Volumes': ','.join(vols) or 'N/A',
-                        'SecurityGroups': ','.join(sg['GroupName'] for sg in i.get('SecurityGroups', [])),
-                        'KeyName': i.get('KeyName', 'N/A'),
-                        'Region': region
-                    })
-                    sn += 1
+            paginator = ec2.get_paginator('describe_instances')
+            for page in paginator.paginate():
+                for res in page['Reservations']:
+                    for i in res['Instances']:
+                        tags = {t['Key']: t['Value'] for t in i.get('Tags', [])}
+                        vols = [b['Ebs']['VolumeId'] for b in i.get('BlockDeviceMappings', []) if 'Ebs' in b]
+                        items.append({
+                            'Sr. No': sn,
+                            'InstanceId': i['InstanceId'],
+                            'Name': tags.get('Name', 'N/A'),
+                            'State': i['State']['Name'],
+                            'Type': i['InstanceType'],
+                            'AZ': i['Placement']['AvailabilityZone'],
+                            'PublicIP': i.get('PublicIpAddress', 'N/A'),
+                            'PrivateIP': i.get('PrivateIpAddress', 'N/A'),
+                            'VpcId': i.get('VpcId', 'N/A'),
+                            'SubnetId': i.get('SubnetId', 'N/A'),
+                            'Volumes': ','.join(vols) or 'N/A',
+                            'SecurityGroups': ','.join(sg['GroupName'] for sg in i.get('SecurityGroups', [])),
+                            'KeyName': i.get('KeyName', 'N/A'),
+                            'Region': region
+                        })
+                        sn += 1
         except Exception as e:
             logger.error(f"EC2 error in {region}: {e}")
     return items
@@ -165,16 +159,18 @@ def fetch_ebs(session, regions):
     for region in regions:
         try:
             ec2 = session.client('ec2', region_name=region)
-            for v in ec2.describe_volumes()['Volumes']:
-                tags = {t['Key']: t['Value'] for t in v.get('Tags', [])}
-                att = v.get('Attachments', [])
-                items.append({
-                    'Sr. No': sn, 'VolumeId': v['VolumeId'], 'Name': tags.get('Name', 'N/A'),
-                    'Size(GB)': v['Size'], 'Type': v['VolumeType'], 'State': v['State'],
-                    'AZ': v['AvailabilityZone'], 'Encrypted': v['Encrypted'],
-                    'AttachedTo': att[0]['InstanceId'] if att else 'N/A', 'Region': region
-                })
-                sn += 1
+            paginator = ec2.get_paginator('describe_volumes')
+            for page in paginator.paginate():
+                for v in page['Volumes']:
+                    tags = {t['Key']: t['Value'] for t in v.get('Tags', [])}
+                    att = v.get('Attachments', [])
+                    items.append({
+                        'Sr. No': sn, 'VolumeId': v['VolumeId'], 'Name': tags.get('Name', 'N/A'),
+                        'Size(GB)': v['Size'], 'Type': v['VolumeType'], 'State': v['State'],
+                        'AZ': v['AvailabilityZone'], 'Encrypted': v['Encrypted'],
+                        'AttachedTo': att[0]['InstanceId'] if att else 'N/A', 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"EBS error in {region}: {e}")
     return items
@@ -187,30 +183,41 @@ def fetch_ecs(session, regions):
     for region in regions:
         try:
             ecs = session.client('ecs', region_name=region)
-            cluster_arns = ecs.list_clusters()['clusterArns']
+            # Paginate clusters
+            cluster_arns = []
+            paginator = ecs.get_paginator('list_clusters')
+            for page in paginator.paginate():
+                cluster_arns.extend(page['clusterArns'])
             if not cluster_arns:
                 continue
-            for c in ecs.describe_clusters(clusters=cluster_arns)['clusters']:
-                clusters_out.append({
-                    'Sr. No': csn, 'ClusterName': c['clusterName'], 'Status': c['status'],
-                    'RunningTasks': c.get('runningTasksCount', 0),
-                    'ActiveServices': c.get('activeServicesCount', 0), 'Region': region
-                })
-                csn += 1
-            # Services
+            # Describe clusters in batches of 100
+            for i in range(0, len(cluster_arns), 100):
+                batch = cluster_arns[i:i+100]
+                for c in ecs.describe_clusters(clusters=batch)['clusters']:
+                    clusters_out.append({
+                        'Sr. No': csn, 'ClusterName': c['clusterName'], 'Status': c['status'],
+                        'RunningTasks': c.get('runningTasksCount', 0),
+                        'ActiveServices': c.get('activeServicesCount', 0), 'Region': region
+                    })
+                    csn += 1
+            # Paginate services per cluster
             for carn in cluster_arns:
                 try:
-                    svc_arns = ecs.list_services(cluster=carn)['serviceArns']
-                    if svc_arns:
-                        for i in range(0, len(svc_arns), 10):
-                            for s in ecs.describe_services(cluster=carn, services=svc_arns[i:i+10])['services']:
-                                services_out.append({
-                                    'Sr. No': ssn, 'ServiceName': s['serviceName'],
-                                    'Cluster': carn.split('/')[-1], 'Status': s.get('status', 'N/A'),
-                                    'Desired': s.get('desiredCount', 0), 'Running': s.get('runningCount', 0),
-                                    'LaunchType': s.get('launchType', 'N/A'), 'Region': region
-                                })
-                                ssn += 1
+                    svc_paginator = ecs.get_paginator('list_services')
+                    svc_arns = []
+                    for page in svc_paginator.paginate(cluster=carn):
+                        svc_arns.extend(page['serviceArns'])
+                    # Describe services in batches of 10
+                    for i in range(0, len(svc_arns), 10):
+                        batch = svc_arns[i:i+10]
+                        for s in ecs.describe_services(cluster=carn, services=batch)['services']:
+                            services_out.append({
+                                'Sr. No': ssn, 'ServiceName': s['serviceName'],
+                                'Cluster': carn.split('/')[-1], 'Status': s.get('status', 'N/A'),
+                                'Desired': s.get('desiredCount', 0), 'Running': s.get('runningCount', 0),
+                                'LaunchType': s.get('launchType', 'N/A'), 'Region': region
+                            })
+                            ssn += 1
                 except Exception:
                     pass
         except Exception as e:
@@ -286,15 +293,17 @@ def fetch_rds(session, regions):
     for region in regions:
         try:
             rds = session.client('rds', region_name=region)
-            for db in rds.describe_db_instances()['DBInstances']:
-                items.append({
-                    'Sr. No': sn, 'DBIdentifier': db['DBInstanceIdentifier'],
-                    'Endpoint': db.get('Endpoint', {}).get('Address', 'N/A'),
-                    'Engine': db['Engine'], 'Version': db['EngineVersion'],
-                    'Class': db['DBInstanceClass'], 'Storage(GB)': db['AllocatedStorage'],
-                    'MultiAZ': db['MultiAZ'], 'Region': region
-                })
-                sn += 1
+            paginator = rds.get_paginator('describe_db_instances')
+            for page in paginator.paginate():
+                for db in page['DBInstances']:
+                    items.append({
+                        'Sr. No': sn, 'DBIdentifier': db['DBInstanceIdentifier'],
+                        'Endpoint': db.get('Endpoint', {}).get('Address', 'N/A'),
+                        'Engine': db['Engine'], 'Version': db['EngineVersion'],
+                        'Class': db['DBInstanceClass'], 'Storage(GB)': db['AllocatedStorage'],
+                        'MultiAZ': db['MultiAZ'], 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"RDS error in {region}: {e}")
     return items
@@ -331,14 +340,16 @@ def fetch_elasticache(session, regions):
     for region in regions:
         try:
             ec = session.client('elasticache', region_name=region)
-            for c in ec.describe_cache_clusters()['CacheClusters']:
-                items.append({
-                    'Sr. No': sn, 'ClusterId': c['CacheClusterId'],
-                    'Engine': c.get('Engine', 'N/A'), 'NodeType': c.get('CacheNodeType', 'N/A'),
-                    'Status': c.get('CacheClusterStatus', 'N/A'),
-                    'Nodes': c.get('NumCacheNodes', 0), 'Region': region
-                })
-                sn += 1
+            paginator = ec.get_paginator('describe_cache_clusters')
+            for page in paginator.paginate():
+                for c in page['CacheClusters']:
+                    items.append({
+                        'Sr. No': sn, 'ClusterId': c['CacheClusterId'],
+                        'Engine': c.get('Engine', 'N/A'), 'NodeType': c.get('CacheNodeType', 'N/A'),
+                        'Status': c.get('CacheClusterStatus', 'N/A'),
+                        'Nodes': c.get('NumCacheNodes', 0), 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"ElastiCache error in {region}: {e}")
     return items
@@ -374,14 +385,16 @@ def fetch_vpcs(session, regions):
     for region in regions:
         try:
             ec2 = session.client('ec2', region_name=region)
-            for v in ec2.describe_vpcs()['Vpcs']:
-                tags = {t['Key']: t['Value'] for t in v.get('Tags', [])}
-                items.append({
-                    'Sr. No': sn, 'VpcId': v['VpcId'], 'Name': tags.get('Name', 'N/A'),
-                    'CidrBlock': v['CidrBlock'], 'State': v['State'],
-                    'IsDefault': v['IsDefault'], 'Region': region
-                })
-                sn += 1
+            paginator = ec2.get_paginator('describe_vpcs')
+            for page in paginator.paginate():
+                for v in page['Vpcs']:
+                    tags = {t['Key']: t['Value'] for t in v.get('Tags', [])}
+                    items.append({
+                        'Sr. No': sn, 'VpcId': v['VpcId'], 'Name': tags.get('Name', 'N/A'),
+                        'CidrBlock': v['CidrBlock'], 'State': v['State'],
+                        'IsDefault': v['IsDefault'], 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"VPC error in {region}: {e}")
     return items
@@ -394,15 +407,17 @@ def fetch_subnets(session, regions):
     for region in regions:
         try:
             ec2 = session.client('ec2', region_name=region)
-            for s in ec2.describe_subnets()['Subnets']:
-                tags = {t['Key']: t['Value'] for t in s.get('Tags', [])}
-                items.append({
-                    'Sr. No': sn, 'SubnetId': s['SubnetId'], 'Name': tags.get('Name', 'N/A'),
-                    'VpcId': s['VpcId'], 'CidrBlock': s['CidrBlock'],
-                    'AZ': s['AvailabilityZone'], 'AvailableIPs': s['AvailableIpAddressCount'],
-                    'Region': region
-                })
-                sn += 1
+            paginator = ec2.get_paginator('describe_subnets')
+            for page in paginator.paginate():
+                for s in page['Subnets']:
+                    tags = {t['Key']: t['Value'] for t in s.get('Tags', [])}
+                    items.append({
+                        'Sr. No': sn, 'SubnetId': s['SubnetId'], 'Name': tags.get('Name', 'N/A'),
+                        'VpcId': s['VpcId'], 'CidrBlock': s['CidrBlock'],
+                        'AZ': s['AvailabilityZone'], 'AvailableIPs': s['AvailableIpAddressCount'],
+                        'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"Subnet error in {region}: {e}")
     return items
@@ -415,13 +430,15 @@ def fetch_security_groups(session, regions):
     for region in regions:
         try:
             ec2 = session.client('ec2', region_name=region)
-            for sg in ec2.describe_security_groups()['SecurityGroups']:
-                items.append({
-                    'Sr. No': sn, 'GroupId': sg['GroupId'], 'GroupName': sg['GroupName'],
-                    'Description': sg['Description'], 'VpcId': sg.get('VpcId', 'N/A'),
-                    'Region': region
-                })
-                sn += 1
+            paginator = ec2.get_paginator('describe_security_groups')
+            for page in paginator.paginate():
+                for sg in page['SecurityGroups']:
+                    items.append({
+                        'Sr. No': sn, 'GroupId': sg['GroupId'], 'GroupName': sg['GroupName'],
+                        'Description': sg['Description'], 'VpcId': sg.get('VpcId', 'N/A'),
+                        'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"SG error in {region}: {e}")
     return items
@@ -434,13 +451,15 @@ def fetch_load_balancers(session, regions):
     for region in regions:
         try:
             elb = session.client('elbv2', region_name=region)
-            for lb in elb.describe_load_balancers()['LoadBalancers']:
-                items.append({
-                    'Sr. No': sn, 'Name': lb['LoadBalancerName'], 'DNSName': lb['DNSName'],
-                    'Type': lb['Type'], 'Scheme': lb['Scheme'],
-                    'State': lb['State']['Code'], 'VpcId': lb['VpcId'], 'Region': region
-                })
-                sn += 1
+            paginator = elb.get_paginator('describe_load_balancers')
+            for page in paginator.paginate():
+                for lb in page['LoadBalancers']:
+                    items.append({
+                        'Sr. No': sn, 'Name': lb['LoadBalancerName'], 'DNSName': lb['DNSName'],
+                        'Type': lb['Type'], 'Scheme': lb['Scheme'],
+                        'State': lb['State']['Code'], 'VpcId': lb['VpcId'], 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"ELB error in {region}: {e}")
     return items
@@ -452,13 +471,15 @@ def fetch_route53(session):
     sn = 1
     try:
         r53 = session.client('route53')
-        for z in r53.list_hosted_zones()['HostedZones']:
-            items.append({
-                'Sr. No': sn, 'Name': z['Name'], 'Id': z['Id'],
-                'RecordSets': z.get('ResourceRecordSetCount', 0),
-                'Private': z.get('Config', {}).get('PrivateZone', False)
-            })
-            sn += 1
+        paginator = r53.get_paginator('list_hosted_zones')
+        for page in paginator.paginate():
+            for z in page['HostedZones']:
+                items.append({
+                    'Sr. No': sn, 'Name': z['Name'], 'Id': z['Id'],
+                    'RecordSets': z.get('ResourceRecordSetCount', 0),
+                    'Private': z.get('Config', {}).get('PrivateZone', False)
+                })
+                sn += 1
     except Exception as e:
         logger.error(f"Route53 error: {e}")
     return items
@@ -470,13 +491,15 @@ def fetch_cloudfront(session):
     sn = 1
     try:
         cf = session.client('cloudfront')
-        dists = cf.list_distributions().get('DistributionList', {}).get('Items', [])
-        for d in dists:
-            items.append({
-                'Sr. No': sn, 'Id': d['Id'], 'DomainName': d['DomainName'],
-                'Status': d['Status'], 'Enabled': d['Enabled']
-            })
-            sn += 1
+        paginator = cf.get_paginator('list_distributions')
+        for page in paginator.paginate():
+            dist_list = page.get('DistributionList', {})
+            for d in dist_list.get('Items', []):
+                items.append({
+                    'Sr. No': sn, 'Id': d['Id'], 'DomainName': d['DomainName'],
+                    'Status': d['Status'], 'Enabled': d['Enabled']
+                })
+                sn += 1
     except Exception as e:
         logger.error(f"CloudFront error: {e}")
     return items
@@ -489,12 +512,14 @@ def fetch_api_gateway(session, regions):
     for region in regions:
         try:
             apigw = session.client('apigateway', region_name=region)
-            for api in apigw.get_rest_apis().get('items', []):
-                items.append({
-                    'Sr. No': sn, 'Name': api.get('name', 'N/A'), 'Id': api['id'],
-                    'Created': safe_dt(api.get('createdDate')), 'Region': region
-                })
-                sn += 1
+            paginator = apigw.get_paginator('get_rest_apis')
+            for page in paginator.paginate():
+                for api in page.get('items', []):
+                    items.append({
+                        'Sr. No': sn, 'Name': api.get('name', 'N/A'), 'Id': api['id'],
+                        'Created': safe_dt(api.get('createdDate')), 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"APIGW error in {region}: {e}")
     return items
@@ -507,12 +532,14 @@ def fetch_cloudformation(session, regions):
     for region in regions:
         try:
             cfn = session.client('cloudformation', region_name=region)
-            for s in cfn.describe_stacks()['Stacks']:
-                items.append({
-                    'Sr. No': sn, 'StackName': s['StackName'], 'Status': s['StackStatus'],
-                    'Created': safe_dt(s['CreationTime']), 'Region': region
-                })
-                sn += 1
+            paginator = cfn.get_paginator('describe_stacks')
+            for page in paginator.paginate():
+                for s in page['Stacks']:
+                    items.append({
+                        'Sr. No': sn, 'StackName': s['StackName'], 'Status': s['StackStatus'],
+                        'Created': safe_dt(s['CreationTime']), 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"CFN error in {region}: {e}")
     return items
@@ -708,13 +735,15 @@ def fetch_stepfunctions(session, regions):
     for region in regions:
         try:
             sfn = session.client('stepfunctions', region_name=region)
-            for sm in sfn.list_state_machines()['stateMachines']:
-                items.append({
-                    'Sr. No': sn, 'Name': sm['name'], 'Arn': sm['stateMachineArn'],
-                    'Type': sm.get('type', 'N/A'),
-                    'Created': safe_dt(sm.get('creationDate')), 'Region': region
-                })
-                sn += 1
+            paginator = sfn.get_paginator('list_state_machines')
+            for page in paginator.paginate():
+                for sm in page['stateMachines']:
+                    items.append({
+                        'Sr. No': sn, 'Name': sm['name'], 'Arn': sm['stateMachineArn'],
+                        'Type': sm.get('type', 'N/A'),
+                        'Created': safe_dt(sm.get('creationDate')), 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"StepFunctions error in {region}: {e}")
     return items
@@ -727,12 +756,13 @@ def fetch_glue(session, regions):
     for region in regions:
         try:
             glue = session.client('glue', region_name=region)
-            for db in glue.get_databases()['DatabaseList']:
-                dbs.append({
-                    'Sr. No': dsn, 'Name': db['Name'],
-                    'Created': safe_dt(db.get('CreateTime')), 'Region': region
-                })
-                dsn += 1
+            for page in glue.get_paginator('get_databases').paginate():
+                for db in page['DatabaseList']:
+                    dbs.append({
+                        'Sr. No': dsn, 'Name': db['Name'],
+                        'Created': safe_dt(db.get('CreateTime')), 'Region': region
+                    })
+                    dsn += 1
             for page in glue.get_paginator('get_jobs').paginate():
                 for j in page['Jobs']:
                     jobs.append({
@@ -787,15 +817,17 @@ def fetch_efs(session, regions):
     for region in regions:
         try:
             efs = session.client('efs', region_name=region)
-            for fs in efs.describe_file_systems()['FileSystems']:
-                items.append({
-                    'Sr. No': sn, 'FileSystemId': fs['FileSystemId'],
-                    'Name': fs.get('Name', 'N/A'), 'State': fs.get('LifeCycleState', 'N/A'),
-                    'SizeBytes': fs.get('SizeInBytes', {}).get('Value', 0),
-                    'MountTargets': fs.get('NumberOfMountTargets', 0),
-                    'Created': safe_dt(fs.get('CreationTime')), 'Region': region
-                })
-                sn += 1
+            paginator = efs.get_paginator('describe_file_systems')
+            for page in paginator.paginate():
+                for fs in page['FileSystems']:
+                    items.append({
+                        'Sr. No': sn, 'FileSystemId': fs['FileSystemId'],
+                        'Name': fs.get('Name', 'N/A'), 'State': fs.get('LifeCycleState', 'N/A'),
+                        'SizeBytes': fs.get('SizeInBytes', {}).get('Value', 0),
+                        'MountTargets': fs.get('NumberOfMountTargets', 0),
+                        'Created': safe_dt(fs.get('CreationTime')), 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"EFS error in {region}: {e}")
     return items
@@ -828,14 +860,16 @@ def fetch_nat_gateways(session, regions):
     for region in regions:
         try:
             ec2 = session.client('ec2', region_name=region)
-            for n in ec2.describe_nat_gateways()['NatGateways']:
-                tags = {t['Key']: t['Value'] for t in n.get('Tags', [])}
-                items.append({
-                    'Sr. No': sn, 'NatGatewayId': n['NatGatewayId'],
-                    'Name': tags.get('Name', 'N/A'), 'VpcId': n.get('VpcId', 'N/A'),
-                    'State': n.get('State', 'N/A'), 'Region': region
-                })
-                sn += 1
+            paginator = ec2.get_paginator('describe_nat_gateways')
+            for page in paginator.paginate():
+                for n in page['NatGateways']:
+                    tags = {t['Key']: t['Value'] for t in n.get('Tags', [])}
+                    items.append({
+                        'Sr. No': sn, 'NatGatewayId': n['NatGatewayId'],
+                        'Name': tags.get('Name', 'N/A'), 'VpcId': n.get('VpcId', 'N/A'),
+                        'State': n.get('State', 'N/A'), 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"NAT GW error in {region}: {e}")
     return items
@@ -986,13 +1020,22 @@ def fetch_backup(session, regions):
     for region in regions:
         try:
             bk = session.client('backup', region_name=region)
-            for p in bk.list_backup_plans()['BackupPlansList']:
-                items.append({
-                    'Sr. No': sn, 'PlanName': p['BackupPlanName'],
-                    'PlanId': p['BackupPlanId'],
-                    'Created': safe_dt(p.get('CreationDate')), 'Region': region
-                })
-                sn += 1
+            next_token = None
+            while True:
+                kwargs = {'MaxResults': 100}
+                if next_token:
+                    kwargs['NextToken'] = next_token
+                resp = bk.list_backup_plans(**kwargs)
+                for p in resp.get('BackupPlansList', []):
+                    items.append({
+                        'Sr. No': sn, 'PlanName': p['BackupPlanName'],
+                        'PlanId': p['BackupPlanId'],
+                        'Created': safe_dt(p.get('CreationDate')), 'Region': region
+                    })
+                    sn += 1
+                next_token = resp.get('NextToken')
+                if not next_token:
+                    break
         except Exception as e:
             logger.error(f"Backup error in {region}: {e}")
     return items
@@ -1026,19 +1069,20 @@ def fetch_kinesis(session, regions):
     for region in regions:
         try:
             kin = session.client('kinesis', region_name=region)
-            streams = kin.list_streams()['StreamNames']
-            for name in streams:
-                try:
-                    desc = kin.describe_stream_summary(StreamName=name)['StreamDescriptionSummary']
-                    items.append({
-                        'Sr. No': sn, 'StreamName': name,
-                        'Status': desc.get('StreamStatus', 'N/A'),
-                        'Shards': desc.get('OpenShardCount', 0),
-                        'Retention(hrs)': desc.get('RetentionPeriodHours', 0), 'Region': region
-                    })
-                    sn += 1
-                except Exception:
-                    pass
+            paginator = kin.get_paginator('list_streams')
+            for page in paginator.paginate():
+                for name in page.get('StreamNames', []):
+                    try:
+                        desc = kin.describe_stream_summary(StreamName=name)['StreamDescriptionSummary']
+                        items.append({
+                            'Sr. No': sn, 'StreamName': name,
+                            'Status': desc.get('StreamStatus', 'N/A'),
+                            'Shards': desc.get('OpenShardCount', 0),
+                            'Retention(hrs)': desc.get('RetentionPeriodHours', 0), 'Region': region
+                        })
+                        sn += 1
+                    except Exception:
+                        pass
         except Exception as e:
             logger.error(f"Kinesis error in {region}: {e}")
     return items
@@ -1051,17 +1095,74 @@ def fetch_redshift(session, regions):
     for region in regions:
         try:
             rs = session.client('redshift', region_name=region)
-            for c in rs.describe_clusters()['Clusters']:
-                items.append({
-                    'Sr. No': sn, 'ClusterId': c['ClusterIdentifier'],
-                    'NodeType': c.get('NodeType', 'N/A'),
-                    'Status': c.get('ClusterStatus', 'N/A'),
-                    'Nodes': c.get('NumberOfNodes', 0),
-                    'DBName': c.get('DBName', 'N/A'), 'Region': region
-                })
-                sn += 1
+            paginator = rs.get_paginator('describe_clusters')
+            for page in paginator.paginate():
+                for c in page['Clusters']:
+                    items.append({
+                        'Sr. No': sn, 'ClusterId': c['ClusterIdentifier'],
+                        'NodeType': c.get('NodeType', 'N/A'),
+                        'Status': c.get('ClusterStatus', 'N/A'),
+                        'Nodes': c.get('NumberOfNodes', 0),
+                        'DBName': c.get('DBName', 'N/A'), 'Region': region
+                    })
+                    sn += 1
         except Exception as e:
             logger.error(f"Redshift error in {region}: {e}")
+    return items
+
+
+def fetch_mq(session, regions):
+    logger.info("Fetching Amazon MQ brokers...")
+    items = []
+    sn = 1
+    for region in regions:
+        try:
+            mq = session.client('mq', region_name=region)
+            next_token = None
+            while True:
+                kwargs = {'MaxResults': 100}
+                if next_token:
+                    kwargs['NextToken'] = next_token
+                resp = mq.list_brokers(**kwargs)
+                for b in resp.get('BrokerSummaries', []):
+                    items.append({
+                        'Sr. No': sn, 'BrokerName': b['BrokerName'],
+                        'BrokerId': b['BrokerId'],
+                        'BrokerState': b.get('BrokerState', 'N/A'),
+                        'EngineType': b.get('EngineType', 'N/A'),
+                        'HostInstanceType': b.get('HostInstanceType', 'N/A'),
+                        'DeploymentMode': b.get('DeploymentMode', 'N/A'),
+                        'Region': region
+                    })
+                    sn += 1
+                next_token = resp.get('NextToken')
+                if not next_token:
+                    break
+        except Exception as e:
+            logger.error(f"MQ error in {region}: {e}")
+    return items
+
+
+def fetch_msk(session, regions):
+    logger.info("Fetching MSK (Kafka) clusters...")
+    items = []
+    sn = 1
+    for region in regions:
+        try:
+            kafka = session.client('kafka', region_name=region)
+            paginator = kafka.get_paginator('list_clusters_v2')
+            for page in paginator.paginate():
+                for c in page.get('ClusterInfoList', []):
+                    items.append({
+                        'Sr. No': sn, 'ClusterName': c.get('ClusterName', 'N/A'),
+                        'ClusterArn': c.get('ClusterArn', 'N/A'),
+                        'ClusterType': c.get('ClusterType', 'N/A'),
+                        'State': c.get('State', 'N/A'),
+                        'Region': region
+                    })
+                    sn += 1
+        except Exception as e:
+            logger.error(f"MSK error in {region}: {e}")
     return items
 
 
@@ -1133,6 +1234,8 @@ def collect_inventory(session):
     data['Kinesis'] = fetch_kinesis(session, regions)
     data['Redshift'] = fetch_redshift(session, regions)
     data['SageMaker'] = fetch_sagemaker(session, regions)
+    data['MQ_Brokers'] = fetch_mq(session, regions)
+    data['MSK_Clusters'] = fetch_msk(session, regions)
 
     # Governance
     cognito_up, cognito_ip = fetch_cognito(session, regions)
@@ -1156,19 +1259,23 @@ def collect_inventory(session):
 # ============================================================================
 
 def export_to_excel_buffer(data_dict):
-    """Export inventory data to an in-memory Excel file (BytesIO)"""
+    """Export inventory data to an in-memory Excel file using openpyxl directly"""
+    wb = Workbook()
+    # Remove default sheet
+    wb.remove(wb.active)
+
+    for sheet_name, data in data_dict.items():
+        if data:
+            ws = wb.create_sheet(title=sheet_name[:31])
+            # Write header
+            headers = list(data[0].keys())
+            ws.append(headers)
+            # Write rows
+            for row in data:
+                ws.append([row.get(h, '') for h in headers])
+
     buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
-        for sheet_name, data in data_dict.items():
-            if data:
-                df = pd.DataFrame(data)
-                for col in df.columns:
-                    if df[col].dtype == 'object':
-                        sample = df[col].dropna().head(1)
-                        if not sample.empty and hasattr(sample.iloc[0], 'strftime'):
-                            df[col] = df[col].apply(safe_dt)
-                # Excel sheet names max 31 chars
-                df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+    wb.save(buffer)
     buffer.seek(0)
     return buffer
 
@@ -1199,9 +1306,6 @@ def lambda_handler(event, context):
     now = datetime.utcnow()
     results = {}
 
-    # SSM client in the Lambda account to read credentials
-    ssm_client = boto3.client('ssm')
-
     for env in envs:
         env = env.strip()
         if env not in ACCOUNTS:
@@ -1214,8 +1318,8 @@ def lambda_handler(event, context):
         logger.info(f"{'='*60}")
 
         try:
-            # Get target account session
-            session = get_account_session(ssm_client, ACCOUNTS[env])
+            # Get target account session via role assumption
+            session = get_account_session(None, ACCOUNTS[env])
             account_id, account_name = get_account_info(session)
             logger.info(f"Account: {account_id} ({account_name})")
 

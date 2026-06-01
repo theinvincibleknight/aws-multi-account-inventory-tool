@@ -4,92 +4,94 @@ This document explains how `lambda_function.py` works, block by block.
 
 ---
 
-## 1. Imports and Configuration (Lines 1–65)
+## 1. Imports and Configuration
 
 ```python
 import boto3
-import pandas as pd
+from openpyxl import Workbook
 from datetime import datetime
 import logging
 import os
 import io
 ```
 
-- `boto3` — AWS SDK for Python, used to call all AWS service APIs
-- `pandas` — Used to convert Python dicts into DataFrames and export to Excel
-- `openpyxl` — Excel engine used by pandas (imported implicitly)
-- `io.BytesIO` — Creates an in-memory file buffer so we can generate Excel without writing to disk (Lambda has limited `/tmp` space)
+- `boto3` — AWS SDK (included in Lambda runtime)
+- `openpyxl` — Excel file generation (provided via Lambda Layer)
+- `datetime`, `logging`, `os`, `io` — Python standard library
 
 ```python
-S3_BUCKET = os.environ.get('S3_BUCKET', 'aws-inventory-collector')
+S3_BUCKET = os.environ.get('S3_BUCKET', 'aws-artifact-collector')
 ```
 
-The S3 bucket name is read from the Lambda environment variable. Defaults to `aws-inventory-collector` if not set.
+S3 bucket name from environment variable, defaults to `aws-artifact-collector`.
+
+---
+
+## 2. Account Definitions
 
 ```python
 ACCOUNTS = {
     'dev': {
-        'access_key_ssm': '/fetch_inv/dev-access-key',
-        'secret_key_ssm': '/fetch_inv/dev-secret-key',
+        'role_arn': 'arn:aws:iam::111111111111:role/inventory-readonly-role',
     },
     'uat': { ... },
     'prod': { ... },
-    'oldprod': { ... },
-    'network': { ... },
-    'sharedservice': { ... },
 }
 ```
 
-Each entry maps an environment name (used in the Lambda payload) to the full SSM Parameter Store paths for that account's AWS access key and secret key. To add a new account, just add a new entry here and create the corresponding SSM parameters.
+Each entry maps an environment name to the IAM role ARN in that target account. The Lambda assumes this role to get temporary read-only credentials. To add a new account, just add a new entry with its role ARN.
 
 ---
 
-## 2. Helper Functions (Lines 67–120)
+## 3. Helper Functions
 
 ### `safe_dt(dt_value)`
-Safely converts datetime objects to strings. Handles:
-- `None` values → returns `'N/A'`
-- Timezone-aware datetimes → strips timezone before formatting
-- Already-string values → returns as-is
-
-This prevents Excel serialization errors from timezone-aware datetime objects.
-
-### `get_ssm_parameter(ssm_client, name)`
-Reads a single parameter from AWS SSM Parameter Store with decryption enabled (`WithDecryption=True`). This is needed because the credentials are stored as `SecureString` type.
+Converts datetime objects to strings safely. Handles None, timezone-aware datetimes, and already-string values. Prevents serialization errors in Excel output.
 
 ### `get_account_session(ssm_client, account_config)`
-Creates a `boto3.Session` for a target AWS account:
-1. Reads the access key from SSM using the path in `account_config['access_key_ssm']`
-2. Reads the secret key from SSM using the path in `account_config['secret_key_ssm']`
-3. Returns a new `boto3.Session` initialized with those credentials
+Creates a boto3 session for a target account using STS AssumeRole:
 
-This session is then used by all fetcher functions to make API calls to the target account.
+```python
+sts = boto3.client('sts')
+response = sts.assume_role(
+    RoleArn=role_arn,
+    RoleSessionName='inventory-collector',
+    DurationSeconds=3600
+)
+credentials = response['Credentials']
+return boto3.Session(
+    aws_access_key_id=credentials['AccessKeyId'],
+    aws_secret_access_key=credentials['SecretAccessKey'],
+    aws_session_token=credentials['SessionToken']
+)
+```
+
+This calls `sts:AssumeRole` on the target account's `inventory-readonly-role`, gets back temporary credentials (valid for 1 hour), and creates a session with those credentials. No long-lived access keys involved.
 
 ### `get_account_info(session)`
-Gets the AWS account ID (via `sts:GetCallerIdentity`) and account alias (via `iam:ListAccountAliases`). The account alias is used in the Excel filename. Falls back to account ID if no alias is set.
+Gets the AWS account ID (via `sts:GetCallerIdentity`) and account alias (via `iam:ListAccountAliases`). The alias is used in the Excel filename.
 
 ### `get_regions(session)`
-Calls `ec2.describe_regions()` to get all enabled AWS regions for the account. All fetcher functions iterate over these regions to collect resources globally. Falls back to `['us-east-1']` on error.
+Calls `ec2.describe_regions()` to get all enabled regions. All fetchers iterate over these.
 
 ---
 
-## 3. Service Fetcher Functions (Lines 122–1050)
+## 4. Service Fetcher Functions (~40 functions)
 
-There are 40+ fetcher functions, all following the same pattern:
+All follow the same pattern:
 
 ```python
 def fetch_<service>(session, regions):
     items = []
-    sn = 1                                    # Serial number counter
-    for region in regions:                     # Iterate all AWS regions
+    sn = 1
+    for region in regions:
         try:
             client = session.client('<service>', region_name=region)
-            # Call the AWS API (with pagination if needed)
-            for resource in api_response:
+            # Call AWS API (with pagination if needed)
+            for resource in response:
                 items.append({
                     'Sr. No': sn,
                     'Field1': resource['Field1'],
-                    ...
                     'Region': region
                 })
                 sn += 1
@@ -98,278 +100,148 @@ def fetch_<service>(session, regions):
     return items
 ```
 
-**Key points:**
-- Each function creates a new boto3 client per region using the target account session
-- Serial numbers (`sn`) provide row numbering in the Excel output
-- Errors in one region don't stop collection in other regions
-- Paginators are used for APIs that return paginated results (Lambda, DynamoDB, CloudWatch, etc.)
+Key points:
+- Each function uses the assumed-role session (temporary credentials)
+- Iterates all regions to collect resources globally
+- Errors in one region don't stop collection in others
+- Serial numbers provide row numbering in Excel
 
 ### Global services (no region loop)
-Some services are global and don't iterate regions:
-- `fetch_s3(session)` — S3 `list_buckets` returns all buckets globally
-- `fetch_route53(session)` — Route53 is a global service
-- `fetch_cloudfront(session)` — CloudFront is global
-- `fetch_iam(session)` — IAM is global
+- `fetch_s3()` — S3 list_buckets is global
+- `fetch_route53()` — Route53 is global
+- `fetch_cloudfront()` — CloudFront is global
+- `fetch_iam()` — IAM is global
 
 ### Multi-return fetchers
-Some functions return multiple datasets:
-- `fetch_ecs()` → returns `(clusters, services)` as two separate lists
-- `fetch_glue()` → returns `(databases, jobs)`
-- `fetch_cognito()` → returns `(user_pools, identity_pools)`
-- `fetch_iam()` → returns `(users, roles, policies)`
-
-### Complete list of fetchers
-
-| Function | AWS Service | Regional/Global |
-|----------|-------------|-----------------|
-| `fetch_ec2` | EC2 Instances | Regional |
-| `fetch_ebs` | EBS Volumes | Regional |
-| `fetch_ecs` | ECS Clusters & Services | Regional |
-| `fetch_ecr` | ECR Repositories | Regional |
-| `fetch_lambda` | Lambda Functions | Regional |
-| `fetch_s3` | S3 Buckets | Global |
-| `fetch_rds` | RDS Instances | Regional |
-| `fetch_dynamodb` | DynamoDB Tables | Regional |
-| `fetch_elasticache` | ElastiCache Clusters | Regional |
-| `fetch_opensearch` | OpenSearch Domains | Regional |
-| `fetch_vpcs` | VPCs | Regional |
-| `fetch_subnets` | Subnets | Regional |
-| `fetch_security_groups` | Security Groups | Regional |
-| `fetch_load_balancers` | ALB/NLB | Regional |
-| `fetch_elastic_ips` | Elastic IPs | Regional |
-| `fetch_nat_gateways` | NAT Gateways | Regional |
-| `fetch_igws` | Internet Gateways | Regional |
-| `fetch_tgws` | Transit Gateways | Regional |
-| `fetch_route53` | Route53 Hosted Zones | Global |
-| `fetch_cloudfront` | CloudFront Distributions | Global |
-| `fetch_api_gateway` | API Gateway REST APIs | Regional |
-| `fetch_cloudformation` | CloudFormation Stacks | Regional |
-| `fetch_cloudtrail` | CloudTrail Trails | Regional |
-| `fetch_cloudwatch_alarms` | CloudWatch Alarms | Regional |
-| `fetch_cloudwatch_logs` | CloudWatch Log Groups | Regional |
-| `fetch_eventbridge` | EventBridge Rules | Regional |
-| `fetch_kms` | KMS Keys | Regional |
-| `fetch_secrets` | Secrets Manager | Regional |
-| `fetch_acm` | ACM Certificates | Regional |
-| `fetch_waf` | WAF Web ACLs | Regional + Global |
-| `fetch_sns` | SNS Topics | Regional |
-| `fetch_sqs` | SQS Queues | Regional |
-| `fetch_stepfunctions` | Step Functions | Regional |
-| `fetch_glue` | Glue Databases & Jobs | Regional |
-| `fetch_kinesis` | Kinesis Streams | Regional |
-| `fetch_redshift` | Redshift Clusters | Regional |
-| `fetch_sagemaker` | SageMaker Notebooks | Regional |
-| `fetch_cognito` | Cognito User & Identity Pools | Regional |
-| `fetch_config_rules` | AWS Config Rules | Regional |
-| `fetch_ssm_params` | SSM Parameters | Regional |
-| `fetch_backup` | Backup Plans | Regional |
-| `fetch_efs` | EFS File Systems | Regional |
-| `fetch_iam` | IAM Users, Roles, Policies | Global |
+- `fetch_ecs()` → `(clusters, services)`
+- `fetch_glue()` → `(databases, jobs)`
+- `fetch_cognito()` → `(user_pools, identity_pools)`
+- `fetch_iam()` → `(users, roles, policies)`
 
 ---
 
-## 4. Inventory Collection Orchestrator (Lines 1052–1120)
+## 5. Inventory Collection Orchestrator
 
 ### `collect_inventory(session)`
 
-This function orchestrates all the fetcher functions for a single account:
+Calls all fetcher functions and returns a dictionary:
+- Keys = Excel sheet names (e.g., `'EC2_Instances'`)
+- Values = lists of dicts (each dict = one row)
 
-```python
-def collect_inventory(session):
-    regions = get_regions(session)
-    data = {}
-
-    # Compute
-    data['EC2_Instances'] = fetch_ec2(session, regions)
-    data['EBS_Volumes'] = fetch_ebs(session, regions)
-    ...
-
-    # Multi-return fetchers are unpacked
-    ecs_clusters, ecs_services = fetch_ecs(session, regions)
-    data['ECS_Clusters'] = ecs_clusters
-    data['ECS_Services'] = ecs_services
-    ...
-
-    return data
-```
-
-It returns a dictionary where:
-- Keys = Excel sheet names (e.g., `'EC2_Instances'`, `'S3'`, `'IAM_Users'`)
-- Values = lists of dicts (each dict is one row in the Excel sheet)
-
-The fetchers are called in logical groups: Compute → Storage → Database → Networking → Management → Security → App Integration → Analytics → Governance → IAM.
+Fetchers are called in groups: Compute → Storage → Database → Networking → Management → Security → App Integration → Analytics → Governance → IAM.
 
 ---
 
-## 5. Excel Export (Lines 1122–1145)
+## 6. Excel Export
 
 ### `export_to_excel_buffer(data_dict)`
 
-Generates an Excel file entirely in memory:
+Generates an Excel file in memory using openpyxl directly:
 
 ```python
+wb = Workbook()
+wb.remove(wb.active)  # Remove default empty sheet
+
+for sheet_name, data in data_dict.items():
+    if data:
+        ws = wb.create_sheet(title=sheet_name[:31])
+        headers = list(data[0].keys())
+        ws.append(headers)
+        for row in data:
+            ws.append([row.get(h, '') for h in headers])
+
 buffer = io.BytesIO()
-with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
-    for sheet_name, data in data_dict.items():
-        if data:  # Skip empty sheets
-            df = pd.DataFrame(data)
-            df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+wb.save(buffer)
 buffer.seek(0)
 return buffer
 ```
 
-- Uses `io.BytesIO` instead of a file path — no disk I/O needed
-- Sheet names are truncated to 31 characters (Excel limit)
-- Empty datasets are skipped (no empty sheets in the output)
-- Any remaining datetime objects are converted to strings via `safe_dt`
+- Creates one sheet per service
+- Sheet names truncated to 31 chars (Excel limit)
+- Empty services are skipped
+- Output is an in-memory BytesIO buffer (no disk I/O)
 
 ### `upload_to_s3(buffer, bucket, s3_key)`
 
-Uploads the in-memory Excel buffer to S3:
-
-```python
-s3.put_object(Bucket=bucket, Key=s3_key, Body=buffer.getvalue(),
-              ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-```
-
-Sets the correct MIME type so the file is recognized as an Excel file when downloaded from S3.
+Uploads the Excel buffer to S3 with the correct MIME type.
 
 ---
 
-## 6. Lambda Handler (Lines 1147–1220)
+## 7. Lambda Handler
 
 ### `lambda_handler(event, context)`
 
-This is the entry point that AWS Lambda invokes.
+Entry point invoked by AWS Lambda.
 
 **Step 1 — Parse input:**
 ```python
 envs = event.get('environments', list(ACCOUNTS.keys()))
-bucket = event.get('bucket', S3_BUCKET)
 ```
-- If `{"environments": ["dev"]}` is passed, only `dev` is processed
-- If no payload, defaults to all accounts in `ACCOUNTS` dict
-- Bucket can also be overridden via the event payload
+- `{"environments": ["dev"]}` → processes only dev
+- No payload → processes all accounts (may timeout)
 
-**Step 2 — Create SSM client:**
-```python
-ssm_client = boto3.client('ssm')
-```
-This uses the Lambda function's own IAM role to read SSM parameters (in the same account where Lambda runs).
-
-**Step 3 — Loop through environments:**
+**Step 2 — Loop through environments:**
 ```python
 for env in envs:
-    # Validate env exists in ACCOUNTS
-    if env not in ACCOUNTS:
-        skip...
-
-    # Create session for target account
-    session = get_account_session(ssm_client, ACCOUNTS[env])
-
-    # Get account info for filename
-    account_id, account_name = get_account_info(session)
-
-    # Collect all inventory
-    data = collect_inventory(session)
-
-    # Generate Excel in memory
-    buffer = export_to_excel_buffer(data)
-
-    # Build S3 path: inventory/YYYY/MM/AccountName_env_YYYYMMDD_HHMMSS.xlsx
-    s3_key = f"inventory/{now.strftime('%Y')}/{now.strftime('%m')}/{account_name}_{env}_{timestamp}.xlsx"
-
-    # Upload to S3
-    upload_to_s3(buffer, bucket, s3_key)
+    session = get_account_session(None, ACCOUNTS[env])  # AssumeRole
+    data = collect_inventory(session)                     # Fetch everything
+    buffer = export_to_excel_buffer(data)                 # Generate Excel
+    upload_to_s3(buffer, bucket, s3_key)                  # Upload to S3
 ```
 
-**Step 4 — Return results:**
+**Step 3 — Return results:**
 ```python
 return {
     'statusCode': 200,
     'body': {
-        'dev': {'status': 'success', 'account_id': '...', 's3_path': '...', 'total_resources': 1234},
-        ...
+        'dev': {'status': 'success', 's3_path': '...', 'total_resources': 1234}
     }
 }
 ```
 
-Each environment's result includes status, account info, S3 path, and total resource count.
+---
+
+## 8. Cross-Account Access Flow
+
+```
+Lambda (Central Account: 471112573018)
+  │
+  ├─ sts:AssumeRole → arn:aws:iam::111111111111:role/inventory-readonly-role
+  │     ↓
+  │   Returns temporary credentials (1 hour TTL)
+  │     ↓
+  │   Creates boto3 Session with temp creds
+  │     ↓
+  │   Calls ReadOnly APIs (describe_instances, list_buckets, etc.)
+  │
+  └─ s3:PutObject → s3://aws-artifact-collector/inventory/...
+```
+
+The trust policy on `inventory-readonly-role` in each target account allows the central account to assume it:
+
+```json
+{
+  "Principal": {
+    "AWS": "arn:aws:iam::471112573018:root"
+  },
+  "Action": "sts:AssumeRole"
+}
+```
+
+The Lambda execution role in the central account has permission to call `sts:AssumeRole` on those target roles.
 
 ---
 
-## 7. Execution Flow Summary
+## 9. Execution Summary
 
 ```
-Lambda invoked with {"environments": ["dev"]}
-  │
-  ├─ Read SSM: /fetch_inv/dev-access-key
-  ├─ Read SSM: /fetch_inv/dev-secret-key
-  ├─ Create boto3 session with those credentials
-  │
-  ├─ Get account ID and alias
-  ├─ Get all enabled regions (e.g., 20+ regions)
-  │
-  ├─ For each of 40+ services:
-  │     For each region:
-  │       Call AWS API → collect resources
-  │
-  ├─ Convert all collected data to Excel (in memory)
-  ├─ Upload Excel to s3://aws-inventory-collector/inventory/2026/04/AcctName_dev_20260414_060000.xlsx
-  │
-  └─ Return summary with resource counts
+1. EventBridge triggers Lambda with {"environments": ["dev"]}
+2. Lambda calls sts:AssumeRole for dev account's role
+3. Gets temporary credentials (no stored secrets)
+4. Fetches 40+ services across all regions using temp creds
+5. Generates Excel with one sheet per service (openpyxl)
+6. Uploads to s3://aws-artifact-collector/inventory/YYYY/MM/file.xlsx
+7. Returns summary with resource count
 ```
 
----
-
-## 8. deploy.sh Flow
-
-```
-sh deploy.sh 1.0.9
-  │
-  ├─ git fetch --all
-  ├─ git checkout 1.0.9
-  ├─ Show git status, ask for confirmation
-  │
-  ├─ Login to ECR (471112573018.dkr.ecr.ap-south-1.amazonaws.com)
-  ├─ Docker build --no-cache --provenance=false
-  │     FROM public.ecr.aws/lambda/python:3.11
-  │     COPY requirements.txt → pip install
-  │     COPY lambda_function.py
-  │
-  ├─ Tag and push image to ECR
-  ├─ aws lambda update-function-code with new image URI
-  └─ Show Lambda function state
-```
-
-The `--provenance=false` flag is critical — without it, Docker BuildKit creates a manifest list (OCI index) that Lambda doesn't support.
-
----
-
-## 9. Dockerfile
-
-```dockerfile
-FROM public.ecr.aws/lambda/python:3.11       # AWS Lambda Python 3.11 base image
-COPY requirements.txt ${LAMBDA_TASK_ROOT}/    # Copy deps list
-RUN pip install -r ... --no-cache-dir         # Install pandas, numpy, openpyxl
-COPY lambda_function.py ${LAMBDA_TASK_ROOT}/  # Copy the function code
-CMD ["lambda_function.lambda_handler"]        # Set the handler
-```
-
-- Uses the official AWS Lambda Python base image from public ECR
-- `LAMBDA_TASK_ROOT` is `/var/task` — the standard Lambda function directory
-- `boto3` is pre-installed in the base image, so only pandas/numpy/openpyxl are installed
-- `--no-cache-dir` keeps the image size smaller
-
----
-
-## 10. Dependencies (requirements.txt)
-
-```
-boto3>=1.26.0        # AWS SDK (already in base image, but listed for completeness)
-pandas==2.2.3        # DataFrame + Excel export
-numpy==1.26.4        # Required by pandas (pinned to avoid source compilation)
-openpyxl>=3.0.0      # Excel engine used by pandas
-```
-
-`pandas` and `numpy` are pinned to specific versions because newer versions (pandas 3.x, numpy 2.x) require a C compiler to build from source, which isn't available in the Lambda base image.
+No access keys, no SSM parameters, no secrets rotation. AWS handles credential expiry automatically.
